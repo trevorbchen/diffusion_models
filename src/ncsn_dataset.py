@@ -26,8 +26,8 @@ class NCSNDataset(Dataset):
         num_scales: int = 10,
         augment: bool = True
     ):
-        print(f"Loading Fashion MNIST {split} dataset...")
-        self.dataset = load_dataset("fashion_mnist")[split]
+        print(f"Loading MNIST {split} dataset...")
+        self.dataset = load_dataset("mnist")[split]
         self.num_scales = num_scales
         self.augment = augment
 
@@ -54,15 +54,10 @@ class NCSNDataset(Dataset):
         if self.augment and torch.rand(1).item() > 0.5:
             image_tensor = torch.flip(image_tensor, dims=[2])
 
-        # Importance sampling: oversample low-sigma levels (second half)
-        # 50% of time sample from low-sigma levels (harder to learn)
-        # 50% of time sample uniformly (coverage of all levels)
-        if torch.rand(1).item() < 0.5:
-            # Sample from second half (lower sigma levels)
-            level_idx = torch.randint(self.num_scales // 2, self.num_scales, (1,)).item()
-        else:
-            # Sample uniformly across all levels
-            level_idx = torch.randint(0, self.num_scales, (1,)).item()
+        # Uniform sampling across all noise levels
+        # With scaled score prediction, all levels have similar difficulty
+        # so we don't need importance sampling
+        level_idx = torch.randint(0, self.num_scales, (1,)).item()
 
         return {
             'image': image_tensor,

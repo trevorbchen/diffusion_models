@@ -18,8 +18,8 @@ def annealed_langevin_dynamics(
     scheduler,
     num_samples=16,
     image_size=(1, 28, 28),
-    steps_per_level=500,
-    step_size=None,
+    steps_per_level=100,
+    eps=2e-5,
     temperature=1.0,
     device='cuda',
     seed=None,
@@ -33,8 +33,8 @@ def annealed_langevin_dynamics(
         scheduler: NCSNScheduler
         num_samples: Number of samples to generate
         image_size: (C, H, W)
-        steps_per_level: Number of Langevin steps per noise level (500 default)
-        step_size: Step size for Langevin dynamics (if None, uses adaptive scaling)
+        steps_per_level: Number of Langevin steps per noise level (100 default)
+        eps: Base step size coefficient (default 2e-5)
         temperature: Noise temperature (1.0 = standard)
         device: Device
         seed: Random seed
@@ -56,9 +56,12 @@ def annealed_langevin_dynamics(
     sigma_min = scheduler.sigma_min
     sigma_max = scheduler.sigma_max
 
+    # Precompute step sizes: eps * (sigma_i / sigma_min)^2
+    step_sizes = eps * (scheduler.sigmas / sigma_min) ** 2
+
     print(f"\nAnnealed Langevin Dynamics:")
     print(f"  {num_levels} noise levels: {sigma_max:.3f} -> {sigma_min:.3f}")
-    print(f"  {steps_per_level} steps per level")
+    print(f"  {steps_per_level} steps per level, eps={eps}")
     print(f"  Total steps: {num_levels * steps_per_level}")
 
     # Initialize from N(0, sigma_max^2)
@@ -70,12 +73,7 @@ def annealed_langevin_dynamics(
     # Iterate: high noise -> low noise
     for level in range(num_levels):
         sigma = scheduler.sigmas[level].item()
-
-        # CRITICAL FIX: Adaptive step size that scales with sigma^2
-        if step_size is None:
-            epsilon = 0.1 * (sigma ** 2)  # Scale with sigma^2 - much more effective!
-        else:
-            epsilon = step_size
+        step_size = step_sizes[level].item()
 
         level_idx = torch.full((num_samples,), level,
                                dtype=torch.long, device=device)
@@ -91,25 +89,24 @@ def annealed_langevin_dynamics(
         # Diagnostic: check score quality every few levels
         if level % 3 == 0 or level >= num_levels - 3:
             with torch.no_grad():
-                score_sample = model(x, level_idx)
+                scaled_score_sample = model(x, level_idx)
+                score_sample = scaled_score_sample / sigma
+                scaled_norm = scaled_score_sample.norm().item()
                 score_norm = score_sample.norm().item()
                 x_min, x_max = x.min().item(), x.max().item()
-            print(f"  Level {level}: sigma={sigma:.4f}, epsilon={epsilon:.5f}, score_norm={score_norm:.2f}, x_range=[{x_min:.2f}, {x_max:.2f}]")
+            print(f"  Level {level}: sigma={sigma:.4f}, step_size={step_size:.2f}, scaled_norm={scaled_norm:.2f}, score_norm={score_norm:.2f}, x=[{x_min:.2f},{x_max:.2f}]")
 
         # Langevin dynamics at this noise level
         for step in range(steps_per_level):
             with torch.no_grad():
-                score = model(x, level_idx)
+                # Model outputs SCALED score (sigma * score)
+                # Divide by sigma to get actual score
+                scaled_score = model(x, level_idx)
+                score = scaled_score / sigma
 
-            # Langevin update: x <- x + epsilon*score + sqrt(2*epsilon)*z
-            # Last 3 levels: pure gradient ascent (no noise injection)
-            # This prevents corrupting nearly-clean samples at low sigma
-            if level >= num_levels - 3:
-                noise = torch.zeros_like(x)
-            else:
-                noise = torch.randn_like(x) * temperature
-
-            x = x + epsilon * score + np.sqrt(2 * epsilon) * noise
+            # Langevin update: x <- x + (step_size/2) * score + sqrt(step_size) * z
+            noise = torch.randn_like(x) * temperature
+            x = x + 0.5 * step_size * score + np.sqrt(step_size) * noise
 
     # Final snapshot
     if save_snapshots:
@@ -125,7 +122,8 @@ def annealed_langevin_dynamics(
 def visualize_annealed_sampling(
     model_path,
     num_samples=4,
-    steps_per_level=500,
+    steps_per_level=100,
+    eps=2e-5,
     device='cuda',
     seed=42
 ):
@@ -165,6 +163,7 @@ def visualize_annealed_sampling(
         model, scheduler,
         num_samples=num_samples,
         steps_per_level=steps_per_level,
+        eps=eps,
         device=device,
         seed=seed
     )
@@ -201,7 +200,8 @@ def visualize_annealed_sampling(
 def generate_grid(
     model_path,
     num_samples=64,
-    steps_per_level=500,
+    steps_per_level=100,
+    eps=2e-5,
     device='cuda',
     seed=42
 ):
@@ -221,6 +221,7 @@ def generate_grid(
         model, scheduler,
         num_samples=num_samples,
         steps_per_level=steps_per_level,
+        eps=eps,
         device=device,
         seed=seed,
         save_snapshots=False
@@ -266,13 +267,13 @@ if __name__ == "__main__":
 
     # Visualize sampling process
     visualize_annealed_sampling(model_path, num_samples=4,
-                                 steps_per_level=500, device=device)
+                                 steps_per_level=100, eps=2e-5, device=device)
 
     # Generate grid
     print("\n" + "="*60)
     print("Generating Sample Grid")
     print("="*60)
     generate_grid(model_path, num_samples=64,
-                  steps_per_level=500, device=device)
+                  steps_per_level=100, eps=2e-5, device=device)
 
     print("\nDone! NCSN uses annealed Langevin: high sigma -> low sigma.")

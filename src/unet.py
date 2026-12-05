@@ -17,6 +17,8 @@ class UNet(nn.Module):
         dim: Base channel dimension
         dim_mults: Tuple of dimension multipliers for each level
         dropout: Dropout probability
+        num_classes: If provided, use learned embeddings for discrete classes/levels
+                     (for NCSN). If None, use sinusoidal embeddings (for DDPM).
     """
 
     def __init__(
@@ -25,18 +27,30 @@ class UNet(nn.Module):
         out_channels: int = 3,
         dim: int = 64,
         dim_mults: tuple = (1, 2, 4, 8),
-        dropout: float = 0.0
+        dropout: float = 0.0,
+        num_classes: int = None
     ):
         super().__init__()
 
-        # Time embedding: sinusoidal -> linear -> GELU -> linear
         time_dim = dim * 4
-        self.time_mlp = nn.Sequential(
-            SinusoidalTimeEmbedding(dim),
-            nn.Linear(dim, time_dim),
-            nn.GELU(),
-            nn.Linear(time_dim, time_dim)
-        )
+        self.num_classes = num_classes
+
+        if num_classes is not None:
+            # Learned embeddings for discrete noise levels (NCSN)
+            self.time_mlp = nn.Sequential(
+                nn.Embedding(num_classes, dim),
+                nn.Linear(dim, time_dim),
+                nn.GELU(),
+                nn.Linear(time_dim, time_dim)
+            )
+        else:
+            # Sinusoidal embeddings for continuous timesteps (DDPM)
+            self.time_mlp = nn.Sequential(
+                SinusoidalTimeEmbedding(dim),
+                nn.Linear(dim, time_dim),
+                nn.GELU(),
+                nn.Linear(time_dim, time_dim)
+            )
 
         # Initial convolution
         self.init_conv = WeightStandardizedConv2d(in_channels, dim, kernel_size=7, padding=3)

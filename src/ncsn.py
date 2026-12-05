@@ -37,37 +37,32 @@ class NCSN:
         """
         Compute NCSN denoising score matching loss.
 
-        Loss formula (with sigma weighting):
-            L = E[sigma * ||s_theta(x + sigma*epsilon, sigma) + epsilon/sigma||^2]
+        Model predicts SCALED score (sigma * score) instead of raw score.
+        This makes training much more stable across noise levels.
+
+        Loss formula:
+            L = E[||sigma*s_theta(x + sigma*epsilon, sigma) + epsilon||^2]
 
         Args:
             clean_images: Clean images (batch, C, H, W)
             level_idx: Noise level indices (batch,)
 
         Returns:
-            Weighted loss value
+            Loss value
         """
         # Add noise at the specified levels
         noisy_images, noise, sigma = self.scheduler.add_noise(clean_images, level_idx)
 
-        # Model predicts score conditioned on noise level
-        # We pass level_idx as the "timestep" - UNet already supports this!
-        predicted_score = self.model(noisy_images, level_idx)
+        # Model predicts SCALED score: sigma * score
+        # This avoids the 1/sigma blowup at small sigma
+        predicted_scaled_score = self.model(noisy_images, level_idx)
 
-        # Target: -epsilon/sigma
-        sigma_expanded = sigma.view(-1, 1, 1, 1)
-        target = -noise / sigma_expanded
+        # Target: -epsilon (not -epsilon/sigma!)
+        # Since we predict sigma*score, target is sigma*(-epsilon/sigma) = -epsilon
+        target = -noise
 
-        # Per-sample loss (MSE)
-        loss_per_sample = ((predicted_score - target) ** 2).mean(dim=(1, 2, 3))
-
-        # UNIFORM weighting - simplest and most stable
-        # sigma^2 weighting compensates for 1/sigma^2 in target, but uniform is cleaner
-        # With importance sampling of low-sigma levels, we don't need fancy weighting
-        weights = torch.ones_like(sigma)
-
-        # Weighted mean (effectively just .mean() with uniform weights)
-        loss = (weights * loss_per_sample).mean()
+        # Simple MSE loss - no weighting needed with scaled score prediction
+        loss = ((predicted_scaled_score - target) ** 2).mean()
 
         return loss
 
@@ -89,7 +84,7 @@ class NCSN:
 
     @torch.no_grad()
     def sample(self, num_samples, image_size=(1, 28, 28),
-               steps_per_level=500, step_size=None, temperature=1.0):
+               steps_per_level=100, eps=2e-5, temperature=1.0):
         """
         Annealed Langevin dynamics sampling.
 
@@ -100,46 +95,41 @@ class NCSN:
         Args:
             num_samples: Number of samples
             image_size: (C, H, W)
-            steps_per_level: Langevin steps at each noise level (500 default)
-            step_size: Step size (if None, uses adaptive sigma^2 scaling)
-            temperature: Final noise temperature (1.0 = standard)
+            steps_per_level: Langevin steps at each noise level (100 default)
+            eps: Base step size coefficient (default 2e-5)
+            temperature: Noise temperature (1.0 = standard)
 
         Returns:
             Generated samples
         """
         self.model.eval()
 
-        # Start from N(0, sigma_max^2)
-        sigma_max = self.scheduler.sigma_max
-        x = torch.randn(num_samples, *image_size).to(self.device) * sigma_max
+        # Precompute step sizes: eps * (sigma_i / sigma_min)^2
+        sigma_min = self.scheduler.sigma_min
+        step_sizes = eps * (self.scheduler.sigmas / sigma_min) ** 2
+
+        # Start from uniform in data range [-1, 1] (like NCSN_MNIST notebook)
+        # This is more stable than N(0, sigma_max^2) which starts too far from data
+        x = torch.rand(num_samples, *image_size).to(self.device) * 2 - 1  # uniform [-1, 1]
 
         # Iterate through noise levels: high (0) to low (L-1)
         for level in range(self.scheduler.num_scales):
             sigma = self.scheduler.sigmas[level].item()
-
-            # CRITICAL FIX: Adaptive step size that scales with sigma^2
-            if step_size is None:
-                epsilon = 0.1 * (sigma ** 2)  # Scale with sigma^2 - much more effective!
-            else:
-                epsilon = step_size
+            step_size = step_sizes[level].item()
 
             level_idx = torch.full((num_samples,), level,
                                    dtype=torch.long, device=self.device)
 
             # Langevin dynamics at this noise level
             for step in range(steps_per_level):
-                # Predict score
-                score = self.model(x, level_idx)
+                # Model outputs SCALED score (sigma * score)
+                # Divide by sigma to get actual score
+                scaled_score = self.model(x, level_idx)
+                score = scaled_score / sigma
 
-                # Langevin update
-                # Last 3 levels: pure gradient ascent (no noise injection)
-                # This prevents corrupting nearly-clean samples at low sigma
-                if level >= self.scheduler.num_scales - 3:
-                    noise = torch.zeros_like(x)
-                else:
-                    noise = torch.randn_like(x) * temperature
-
-                x = x + epsilon * score + np.sqrt(2 * epsilon) * noise
+                # Langevin update: x <- x + (step_size/2) * score + sqrt(step_size) * z
+                noise = torch.randn_like(x) * temperature
+                x = x + 0.5 * step_size * score + np.sqrt(step_size) * noise
 
         return torch.clamp(x, -1, 1)
 
@@ -149,12 +139,12 @@ def train_ncsn(
     batch_size=128,
     learning_rate=1e-3,
     num_scales=10,
-    sigma_min=0.01,
-    sigma_max=1.0,
+    sigma_min=0.005,
+    sigma_max=10.0,
     schedule_type='geometric',
     device='cuda',
     save_dir='../models',
-    wandb_project='ncsn-fashion-mnist'
+    wandb_project='ncsn-mnist'
 ):
     """
     Train NCSN model.
@@ -199,13 +189,14 @@ def train_ncsn(
     for i, sigma in enumerate(scheduler.sigmas_np):
         print(f"  Level {i}: sigma = {sigma:.4f}")
 
-    # Create model (same UNet - it already handles conditioning!)
+    # Create model with learned embeddings for discrete noise levels
     model = UNet(
         in_channels=1,
         out_channels=1,
         dim=64,
         dim_mults=(1, 2, 4),
-        dropout=0.1
+        dropout=0.1,
+        num_classes=num_scales  # Use learned embeddings instead of sinusoidal
     )
     print(f"\nModel parameters: {sum(p.numel() for p in model.parameters()):,}")
 
@@ -291,7 +282,7 @@ def train_ncsn(
         # Generate samples every epoch
         if (epoch + 1) % 1 == 0:
             print("Generating samples...")
-            samples = ncsn.sample(num_samples=16, steps_per_level=500)
+            samples = ncsn.sample(num_samples=16, steps_per_level=100, eps=2e-5)
             wandb.log({
                 'generated_samples': [wandb.Image(img.cpu()) for img in samples]
             })
@@ -316,7 +307,8 @@ def train_ncsn(
             'out_channels': 1,
             'dim': 64,
             'dim_mults': (1, 2, 4),
-            'dropout': 0.1
+            'dropout': 0.1,
+            'num_classes': num_scales
         },
         'model_type': 'NCSN'
     }, final_model_path)
@@ -328,14 +320,14 @@ def train_ncsn(
 
 if __name__ == "__main__":
     train_ncsn(
-        epochs=5,
+        epochs=5,  # Increased from 5 to match notebook's ~30k iterations
         batch_size=128,
         learning_rate=1e-3,
-        num_scales=10,
-        sigma_min=0.01,
-        sigma_max=1.0,
+        num_scales=10,        
+        sigma_min=0.005,
+        sigma_max=10.0,
         schedule_type='geometric',  # 'geometric' or 'cosine' - geometric is better for NCSN
         device='cuda' if torch.cuda.is_available() else 'cpu',
         save_dir='../models',
-        wandb_project='ncsn-fashion-mnist'
+        wandb_project='ncsn-mnist'
     )

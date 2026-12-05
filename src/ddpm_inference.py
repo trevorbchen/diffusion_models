@@ -140,7 +140,7 @@ if __name__ == "__main__":
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}\n")
 
-    snapshots, timesteps = visualize_denoising_steps(model_path, num_samples=4, device=device, seed=42)
+    snapshots, timesteps = visualize_denoising_steps(model_path, num_samples=4, device=device)
 
     print(f"\nCaptured {len(snapshots)} snapshots at timesteps: {timesteps}")
     print("Each row shows one sample being gradually denoised from random noise to a clean image!")
